@@ -1,0 +1,401 @@
+---
+title: "DS-422 Final"
+author: "Vlad Tomutiu"
+format:
+  html:
+    embed-resources: true
+---
+
+## Research Questions
+
+**How does access to BART, and to jobs reachable by BART, differ between lower-income and higher-income neighborhoods in the Bay Area and East Bay?**
+
+------------------------------------------------------------------------
+
+## BART Schedule Data
+
+```{r}
+library(tidyverse)
+# Path to the BART GTFS zip downloaded from bart.gov
+bart_zip <- "data/google_transit_20260810-20270108_v04.zip"
+
+# Reads tables from the zip as text from every column
+rd <- function(f) read_csv(unz(bart_zip, f), col_types = cols(.default = "c"))
+
+# Load the four tables used in the analysis
+stops_raw  <- rd("stops.txt")       # coordinates of stations and where stops located
+trips      <- rd("trips.txt")       # trips and schedules for each train
+stop_times <- rd("stop_times.txt")  # arrival time at each station
+cal        <- rd("calendar.txt")    # schedule for each day
+
+# Creates the aarliest start date and latest end date across all schedules, and confirms those dates are current
+cal |> summarise(first_date = min(start_date), last_date = max(end_date))
+
+# Keep one row per station, instead of platform
+stations_all <- stops_raw |>
+  filter(location_type == "1") |>
+  # Keeps station ID, station name, and turns latitude and longitude from a text to a number
+  transmute(station_id = stop_id, station_name = stop_name,
+            lat = as.numeric(stop_lat), lon = as.numeric(stop_lon)) |>
+  # drop any station missing coordinates
+  filter(!is.na(lat), !is.na(lon))
+
+# number of stations kept
+nrow(stations_all)
+```
+
+The BART schedule comes from BART's public GTFS feed, used to publish stations, routes, and timetables.
+
+-   stops: station names and locations
+
+-   trips: each train run and whether it runs on weekdays or weekends
+
+-   stop_times: when each train reaches each station
+
+-   calendar: the dates each schedule is valid
+
+The schedule is valid from August 10, 2026 to January 10, 2027.
+
+## Census tracts, income, and population
+
+Download income and population for every tract in the 3 counties
+
+```{r}
+library(tidyverse)
+library(sf)
+library(lehdr)        # LEHD LODES jobs data
+library(tidycensus)   # ACS data and tract boundaries
+
+# Income and population for every tract in the two counties
+acs_raw <- get_acs(
+  geography = "tract",
+  # median hosuehold income and population for tracts
+  variables = c(med_hh_income = "B19013_001", pop = "B01003_001"),
+  state = "CA", county = c("San Francisco", "Alameda", "San Mateo"),
+  # The 5 years from 2019-2023 we will take the tracts from
+  year = 2023, survey = "acs5", geometry = TRUE, output = "wide"
+)
+
+# Cleaning: keep tracts with people and a reported income and drops tracts that do not have people or income
+access <- acs_raw |>
+  transmute(GEOID, med_hh_incomeE, pop = popE) |>
+  # drop tracts with no residents or income
+  filter(pop > 0, !is.na(med_hh_incomeE)) |>
+  # switch to a coordinate system measured in meters
+  st_transform(26910)
+
+# shows amount of tracts removed by cleaning
+cat("Tracts downloaded:", nrow(acs_raw), " kept:", nrow(access), "\n")
+
+# Jobs located in each tract in 2022
+wac <- grab_lodes(state = "ca", year = 2022, lodes_type = "wac",
+                  # all jobs, all workers, summed up to the tract level
+                  job_type = "JT00", segment = "S000", agg_geo = "tract") |>
+  # rename the tract ID column to GEOID so it matches
+  rename(any_of(c(GEOID = "w_tract", GEOID = "w_geocode"))) |>
+  # keep the tract ID and total jobs, all that is needed
+  select(GEOID, jobs = C000)
+
+#add jobs to the tract table
+access <- access |>
+  left_join(wac, by = "GEOID") |>
+  mutate(jobs = replace_na(jobs, 0))    # tracts with no jobs listed get 0 instead of missing
+
+sum(access$jobs)   # total jobs in the study area
+```
+
+## Travel Times Between BART Stations
+
+This step turns the schedule into a network. Stations are all different points, and all the trains that go to different stations are links that gives a number for the ride time from each station for weekday trains that start between 7 and 9 AM. Resulting in us being able to find the total ride time in minutes between any two stations.
+
+```{r}
+library(igraph)       # shortest paths on the BART network
+# Convert "HH:MM:SS" text to minutes
+hms_to_min <- function(x) {
+  # splits each time into hours, minutes,  and seconds
+  p <- str_split_fixed(x, ":", 3)
+  as.numeric(p[, 1]) * 60 + as.numeric(p[, 2]) + as.numeric(p[, 3]) / 60
+}   # hours x 60 + minutes + seconds / 60 in order to just get a minutes number
+
+# Table that links each platform to the station it belongs to
+parent_map <- stops_raw |>
+  transmute(stop_id, station_id = if_else(is.na(parent_station) | parent_station == "", stop_id, parent_station))  # if the stop has no parent station use its own ID; otherwise use its parent's ID
+
+# Weekday trips, with times in minutes
+# IDs of schedules that run on Wednesdays
+weekday_services <- cal |> filter(wednesday == "1") |> pull(service_id)
+# IDs of train that follow that schedule
+weekday_trips    <- trips |> filter(service_id %in% weekday_services) |> pull(trip_id)
+
+st <- stop_times |>
+  filter(trip_id %in% weekday_trips) |>  #keep only weekday trains (when people work)
+  mutate(seq = as.integer(stop_sequence), arr = hms_to_min(arrival_time)) |> # stop order as a number, arrival time in minutes
+  left_join(parent_map, by = "stop_id") |>     # left join the station ID for each stop
+  arrange(trip_id, seq)  # sort each trip in order of how they would travel
+
+# Keep trips that start between 7:00 and 9:00 AM
+am_trips <- st |>
+  group_by(trip_id) |>
+  summarise(t0 = first(arr), .groups = "drop") |>  # find the time each run starts
+  filter(t0 >= 7 * 60, t0 < 9 * 60) |>
+  pull(trip_id)    # save just the trip IDs
+
+# Ride time between stations
+edges <- st |>
+  filter(trip_id %in% am_trips) |>
+  group_by(trip_id) |>
+  mutate(to = lead(station_id), arr_next = lead(arr)) |>  # for each stop, find the next station and its arrival time
+  ungroup() |>   # removes already grouped sections
+  filter(!is.na(to), to != station_id) |> # drop stops in the past and changes between the same station
+  transmute(a = pmin(station_id, to), b = pmax(station_id, to), minutes = arr_next - arr) |>   # Make alphebatical so no double trips, and calculates ride time, difference in arrival times
+  filter(a %in% stations_all$station_id, b %in% stations_all$station_id) |>
+  group_by(a, b) |> # group all runs of the same station pair
+  summarise(minutes = median(minutes), .groups = "drop") # use the median ride time for each pair
+
+# Build the network
+g <- graph_from_data_frame(edges, directed = FALSE) # stations are points, with links from station to station
+ride <- distances(g, weights = E(g)$minutes)   # shortest total ride time between stations
+
+# Check time from Embarcadero to Fruitvale, make sure number looks realtistic
+nm <- setNames(stations_all$station_id, stations_all$station_name)
+ride[nm["Embarcadero"], nm["Fruitvale"]]
+
+```
+
+## Distance from Tract to Nearest Station
+
+This turns stations into map points and measures how far center of every tract is to the closest BART station.
+
+```{r}
+# Station points in meters
+# start from the station table, keeps station in network, 
+stations <- stations_all |>
+  filter(station_id %in% rownames(ride)) |>
+  st_as_sf(coords = c("lon", "lat"), crs = 4326) |>  # turn lon/lat columns into map points (GPS coordinate system), then switches to meters to stay consistent
+  st_transform(26910) 
+
+# Distance in meters from each tract's center to each station
+D <- st_distance(st_point_on_surface(access), stations)
+D <- matrix(as.numeric(D), nrow = nrow(D)) # only numbers
+
+access$dist_km <- apply(D, 1, min) / 1000 # shortest distance changed to kilometers
+access$nearest_station <- stations$station_name[apply(D, 1, which.min)] # name of the station with the shortest distance
+```
+
+## Assumptions
+
+These are the assumptions I made for how long people would be willing to walk, wait, and take to reach their job.
+
+```{r}
+# Assumptions
+walk_speed_m_per_min <- 80    # average walking speed in meters per minute (google)
+detour_factor        <- 1.3   # not walking in a straight line to destination
+max_walk_min         <- 30    # max time walking to or from station
+wait_min             <- 20    # average wait for a train
+cutoff_min           <- 60    # total trip time limit
+
+# Straight-line distance that the maximum walk allows (about 1.8 km)
+max_walk_km <- max_walk_min * walk_speed_m_per_min / detour_factor / 1000 # walk minutes x speed, shrunk by the detour factor, in km
+```
+
+## Jobs Reachable by BART from each Tract
+
+This calculates which destination tracts can be reached within the time limit by walking to a station, waiting, riding BART, and walking from the destination station. The jobs in all reachable tracts are added up.
+
+```{r}
+# Walking minutes from each tract to each station
+W <- D * detour_factor / walk_speed_m_per_min # straight-line meters x 1.3 / 80 m per minute = walking minutes
+W[W > max_walk_min] <- Inf # stations beyond the walking limit become inf so that they are no longer reachable jobs
+
+# Ride times must use at least one BART trip
+R <- ride[stations$station_id, stations$station_id] # reorder the ride-time matrix to match the station order in W
+diag(R) <- Inf # a station to itself is not a BART trip, so it does not work or make sense
+
+n <- nrow(W); k <- ncol(W)  # n = number of tracts, k = number of stations
+
+M <- matrix(Inf, n, k) # start with every time that cannot be reached
+for (a in seq_len(k)) {    # try each station as the boarding station
+  M <- pmin(M, (W[, a] + wait_min) + matrix(R[a, ], n, k, byrow = TRUE)) # walk to station + wait at station + ride from station to station; keep the fastest
+}
+
+T_od <- matrix(Inf, n, n)  # start with every start-to-destination time that cannot be reached
+for (b in seq_len(k)) {  # try each station as the exit station
+  T_od <- pmin(T_od, outer(M[, b], W[, b], "+")) # time to reach station + walk from station to each tract where jobs are located; keep the fastest
+}
+
+# Count a destination's jobs if the whole trip fits within the time limit
+reach <- T_od <= cutoff_min # TRUE where the full trip is within the 60-minute limit
+diag(reach) <- FALSE   # do not count a tract's own jobs
+
+access$jobs_by_bart <- as.numeric((reach * 1) %*% as.numeric(access$jobs)) # sum the jobs of every reachable tract for each starting tract
+```
+
+## Comparing Income Groups
+
+This step splits tracts into four income groups and summarizes the BART access for each quantile.
+
+```{r}
+library(knitr) # provides kable() so we can format tables
+# Income quartiles
+access <- access |>
+  mutate(income_group = ntile(med_hh_incomeE, 4) |> # split tracts into four equal-sized groups by income
+           factor(labels = c("Q1 (lowest)", "Q2", "Q3", "Q4 (highest)")))
+
+# Summary by income group
+summary_tbl <- access |>
+  st_drop_geometry() |> # remove map shapes so it works as a plain table
+  group_by(income_group) |> # calculate one row per income group
+  summarise(
+    tracts = n(), # number of tracts in the group
+    median_income = median(med_hh_incomeE), # middle income value in the group
+    median_dist_km = median(dist_km), # middle distance to nearest station
+    pct_too_far = mean(dist_km > max_walk_km) * 100, # percent of tracts farther than the walking limit
+    mean_jobs_by_bart = mean(jobs_by_bart), # average jobs reachable by BART
+    .groups = "drop"   # drops groups
+  )
+
+kable(summary_tbl, digits = c(0, 0, 0, 2, 0, 0), # print the table; decimals for each column
+      format.args = list(big.mark = ","), # add commas
+      col.names = c("Income group", "Tracts", "Median income ($)",
+                    "Median distance to BART (km)",
+                    paste0("% of tracts too far to walk to BART (over ",
+                           round(max_walk_km, 1), " km)"),
+                    "Mean jobs reachable by BART"),
+      caption = "BART access by income quartile of census tracts")
+```
+
+## Interactive Map of Income and BART Stations
+
+This map shades each tract by income group and marks BART stations. Each tract shows the average income, nearest station, and how many jobs are reachable. The name of each BART station is also clickable.
+
+```{r}
+library(leaflet)      # interactive map
+library(scales)       # number formatting, $, commas, and %
+
+# leaflet needs lon/lat (EPSG:4326)
+tracts_ll   <- access   |> st_transform(4326)
+stations_ll <- stations |> st_transform(4326)
+
+# Four income bins with equal numbers of tracts (quartiles)
+brks <- unique(quantile(tracts_ll$med_hh_incomeE, probs = seq(0, 1, 0.25), na.rm = TRUE))  # income values that separate the four groups
+pal  <- colorBin("YlGnBu", domain = tracts_ll$med_hh_incomeE, bins = brks, na.color = "grey90")  # color scale: light yellow (low) to dark blue (high)
+
+leaflet() |>
+  addProviderTiles(providers$CartoDB.Positron) |>  # add a light gray street basemap
+  addPolygons(data = tracts_ll,  # draw the census tracts
+              fillColor = ~pal(med_hh_incomeE), fillOpacity = 0.6, # fill color based on the tract's income, and make slightly see through
+              color = "white", weight = 0.5, # outlines
+              popup = ~paste0("Tract ", GEOID,
+                              "<br>Median income: ", scales::dollar(med_hh_incomeE),
+                              "<br>Nearest BART: ", nearest_station,
+                              " (", round(dist_km, 1), " km)",
+                              "<br>Jobs reachable by BART: ",
+                              scales::comma(jobs_by_bart))) |> # popup starts with the tract ID, has median income with commas, the nearest BART, and how many jobs are reachable.
+  addCircleMarkers(data = stations_ll, radius = 4, stroke = FALSE,
+                   color = "#E6197F", fillOpacity = 0.9,
+                   popup = ~station_name) |> # draw each station as a small dot, make pink so it pops
+  addLegend(pal = pal, values = tracts_ll$med_hh_incomeE, # add a color legend for income
+            title = "Median household income",
+            labFormat = labelFormat(prefix = "$", big.mark = ",")) # show legend values as dollars with commas
+```
+
+## Static Maps of Distance and Jobs Reachable
+
+Maps showing each tract colored by its distance to the nearest BART station and by the number of jobs it can reach by BART.
+
+```{r}
+ggplot(access) +
+  geom_sf(aes(fill = dist_km), color = NA) + # draw tracts colored by distance, with no outlines
+  geom_sf(data = stations, color = "white", size = 1) + # draw stations as small white dots
+  scale_fill_viridis_c(option = "magma", direction = -1, trans = "sqrt",  # magma colors, light = close; sqrt scale spreads out small distances
+                       name = "Distance to\nnearest BART\nstation (km)") +
+  labs(title = "Distance from each tract to the nearest BART station",
+       caption = "Source: BART GTFS; tract centers; white dots are stations") +
+  theme_void()
+
+ggplot(access) +
+  geom_sf(aes(fill = jobs_by_bart), color = NA) + # draw tracts colored by jobs reachable, with no outlines
+  scale_fill_viridis_c(option = "cividis", labels = comma, # cividis colors; legend numbers with commas
+                       name = "Jobs reachable\nby BART") +
+  labs(title = paste0("Jobs reachable by BART within ", cutoff_min, " minutes"),
+       subtitle = paste0("Weekday 7-9 AM service; up to ", max_walk_min,
+                         "-minute walks; ", wait_min, "-minute wait"),
+       caption = "Sources: BART GTFS, LEHD LODES 2022") +
+  theme_void()
+```
+
+## Tracts distance and access by Income Group
+
+These bar charts show, for each income group, what share of tracts falls are what distance away from each income group and how many jobs are accessible.
+
+```{r}
+# Stacked bars: share of tracts in each income group falling in each section
+share_plot <- function(var, breaks, labels, legend_title, title, direction = 1) {
+  # reusable function that draws one stacked bar chart
+  access |>
+    st_drop_geometry() |> # remove map shapes so it is a plain table
+    mutate(band = cut({{ var }}, breaks = breaks, labels = labels, include.lowest = TRUE)) |> # sort each tract by its value
+    count(income_group, band) |> # count tracts in each income group and section
+    group_by(income_group) |>
+    mutate(share = n / sum(n)) |> # turn counts into shares that add to 100% per group
+    ggplot(aes(income_group, share, fill = band)) + # bars by income group, colored by band
+    geom_col(color = "white") +
+    scale_y_continuous(labels = percent, expand = c(0, 0)) + # show the y-axis as percentages, starting at the bottom edge
+    scale_fill_viridis_d(direction = direction, name = legend_title) +
+    labs(x = "Income quartile (tracts)", y = "Share of tracts in the group", title = title) +
+    theme_minimal()
+}
+
+# Distance to the nearest station (bright = closest)
+share_plot(dist_km, # measure to sort into sections: distance to nearest station
+           breaks = c(0, 0.8, 1.6, 3, 5, Inf), # sections by km
+           labels = c("Under 0.8 km", "0.8-1.6 km", "1.6-3 km", "3-5 km", "Over 5 km"),
+           legend_title = "Distance to\nnearest station",
+           title = "Distance to BART by income group",
+           direction = -1) # reverses colors so the closest band is brightest
+
+# Jobs reachable by BART (bright = most jobs)
+share_plot(jobs_by_bart, # jobs reachable by BART measured by section
+           breaks = c(-Inf, 0, 100000, 300000, Inf), # all the sections, including none
+           labels = c("None", "Under 100,000", "100,000-300,000", "Over 300,000"),
+           legend_title = "Jobs reachable\nby BART",
+           title = "Job access by BART across income groups")
+```
+
+## Introduction, Data, and Cleaning
+
+Public transportation plays an important role in providing people with access to jobs. However, lowr income groups are normally situated in areas around big cities with less access to public transportation, making it harder for them to go to work. I wanted to do some research into whether lower-income and higher-income census tracts in the Bay Area have different levels of access to BART and how reachable jobs are for different income groups.
+
+This analysis looks into Median household income and population information came from the U.S. Census Bureau's 2019–2023 American Community Survey (ACS) 5-year estimates. Employment information came from the Census Bureau's 2022 Longitudinal Employer-Household Dynamics (LEHD) Origin-Destination Employment Statistics (LODES). BART station locations and weekday train schedules came from BART's public General Transit Feed Specification (GTFS) data.
+
+I looked into census tracts in the San Francisco, Alameda, and San Mateo counties, where the BART is located, and created four income quartiles to analyze. Each group was compared based on its distance to the nearest BART station and the number of jobs residents could potentially reach using BART within a 60-minute trip.
+
+My data cleaning included removing census tracts without residents or reported household income, dividing the tracts into four approximately equal-sized groups based on median household income.
+
+To evaluate accessibility, I looked into the distances from the center of each census tract to its nearest BART station. I made an assumption that the maximum walking time for a worker to walk to or from a station was no more then 30 minutes, which was about 1.85 kilometers when taking into account average speed walking and streets. I also assumed that workers would not use the BART if their job could be reached within 60 minutes. This included walking to a station, waiting for a train, riding BART, and walking from the destination station to the destination tract. The model assumed an average walking speed of 80 meters per minute, a walking detour factor of 1.3, and a 20-minute train wait. Train travel times were estimated using weekday services beginning between 7:00 and 9:00 AM. The resulting measurements were averaged by income quartile to compare transportation accessibility across neighborhoods.
+
+## Results
+
+My first major finding was that higher-income census tracts are normally located farther farther from BART stations than lower-income census tracts. As shown in the stacked bar chart, the lowest income quantile actually had the lowest distance from their nearest BART station, and it continued to increase as income increased.
+
+When looking at the table, the lowest-income group (Q1) has a median distance of 1.52 km, compared to 2.09 km for Q2, 2.67 km for Q3, and 3.59 km for the highest-income group (Q4).
+
+The percentage of tracts located beyond the assumed walking distance of approximately 1.85 km also increased as income groups increased. In Q1, 39% of tracts are too far to walk to BART within the assumed 30 minutes. This increases to 55% in Q2, 67% in Q3, and 78% in Q4.
+
+This means that lower-income neighborhoods are normally closer to BART stations, creating an opportunity for those that may not want to pay for expensive parking, gas, or might not have a car in this area.
+
+Looking at jobs accessible by BART across income groups, the results show that Lower-income tracts are more likely to have access to larger numbers of jobs through BART. For example, the lowest-income group has an average of 195,524 reachable jobs, while the highest-income group has an average of only 67,272. This is a significant difference and shows a active attempt to help those that may not have as large of an income. This trend is constant, as the average number of reachable jobs also decreases consistently across the middle income groups, from 109,096 in Q2 to 93,573 in Q3.
+
+Overall, the results show that lower-income census tracts in the three-county study area have greater access to BART and therefore more access to their jobs and other employment opportunities.
+
+## Limitations
+
+While I believe this project gave me a clear answer, there are still several limitations that may have hindered my results and potentially could help make their project more accurate. First, I tried to estimate the amount of time people would be willing to take to get to work, however this could change from person to person and I did not have information on what people would generally considered a reasonable time. Other things like walking speed, different travel conditions such as different times to get to and leave work can also cause changes. Secondly, I did not look into how likely people are to drive to the BART, park there, and get to work from there using public transportation. Additionally, the employment data comes from 2022, while the income data is from a 5 year period between 2019–2023. The BART schedule is also from a 3 month period in 2026 to 2027. These differences also decreases accuracy.
+
+## Sources
+
+1.  Bay Area Rapid Transit (BART). General Transit Feed Specification (GTFS) schedules. <https://www.bart.gov/schedules/developers/gtfs>
+
+2.  U.S. Census Bureau. 2019–2023 American Community Survey (ACS) 5-Year Estimates. Median Household Income (B19013) and Total Population (B01003). <https://www.census.gov/data/developers/data-sets/acs-5year.html>
+
+3.  U.S. Census Bureau. Longitudinal Employer-Household Dynamics (LEHD), 2022 Origin-Destination Employment Statistics (LODES), Workplace Area Characteristics (WAC). <https://lehd.ces.census.gov/data/>

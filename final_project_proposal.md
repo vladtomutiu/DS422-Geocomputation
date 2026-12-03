@@ -16,7 +16,7 @@ Download this file and add it to your DS422 Repository, then edit right in the g
 
 What do you want to find out? Phrase it as a question. Mention the place and time period if they are relevant.
 
-**Do lower-income neighborhoods in San Francisco and Alameda County have better or worse access to transit and to jobs by transit than higher-income neighborhoods?**
+**How does access to BART, and to jobs reachable by BART, differ between lower-income and higher-income neighborhoods in the Bay Area and East Bay?**
 
 ------------------------------------------------------------------------
 
@@ -24,15 +24,13 @@ What do you want to find out? Phrase it as a question. Mention the place and tim
 
 List each dataset and where it comes from (agency, website, link). Note the format (shapefile, raster, CSV with coordinates, etc.) and the spatial and temporal coverage if you know it.
 
--   **American Community Survey (ACS) 5-year estimates: median household income and population**
+-   **American Community Survey (ACS) 5-year estimates: median household income and population.** U.S. Census Bureau, <https://www.census.gov/programs-surveys/acs>, accessed in R with the `tidycensus` package. Table by census tract for San Francisco, Alameda, and San Mateo counties, 2019-2023 estimates.
 
--   **Census tract boundaries**
+-   **Census tract boundaries.** U.S. Census Bureau TIGER/Line cartographic boundaries, accessed with `tidycensus`. Polygons for San Francisco, Alameda, and San Mateo counties, 2023.
 
--   **LEHD Origin-Destination Employment Statistics (LODES), WAC table: jobs by workplace**
+-   **LEHD Origin-Destination Employment Statistics (LODES), WAC table: jobs by workplace.** U.S. Census Bureau, <https://lehd.ces.census.gov/data/>, accessed with the `lehdr` package. Table of total jobs by tract for California, 2022.
 
--   **Transit schedules (GTFS) for Muni, BART, and AC Transit**
-
--   **OpenStreetMap street network extract**
+-   **BART schedule data (GTFS).** Bay Area Rapid Transit, <https://www.bart.gov/schedules/developers/gtfs>. A .zip of text tables (stations with coordinates, trips, stop times, calendar) for the whole BART system from August 10, 2026 to January 10, 2027.
 
 ------------------------------------------------------------------------
 
@@ -40,17 +38,15 @@ List each dataset and where it comes from (agency, website, link). Note the form
 
 What methods will you actually run? For example, image segmentation, spatial statistics, time series analysis etc.
 
--   **Cartographic visualization**
+-   **Spatial data preparation and joins:** cleaning census tracts, joining income and jobs data to tract polygons, and changing everything to make it in meters.
 
--   **Statistical comparison**
+-   **Distance analysis:** measuring the distance from each tract's center to the nearest BART station.
 
--   **Spatial data preparation and joins**
+-   **Network travel times:** turning the BART schedule into a network of stations and finding ride times between stations, finally combining them with wait times at stations as well as walking distance to decide job reachability by BART within 60 minutes.
 
--   **Network-based transit routing and accessibility analysis**
+-   **Statistical comparison:** Creating income quantiles, comparing job access across the income groups.
 
--   **Walking-distance service areas (isochrones)**
-
-------------------------------------------------------------------------
+-   **Cartographic visualization:** an interactive leaflet map of income and BART stations, as well as other maps that show distance from each tract to the nearest BART and jobs reachable by the BART.
 
 ## 4. 3-5 peer-reviewed publications or news articles surrounding my research question
 
